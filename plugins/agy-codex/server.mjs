@@ -9,9 +9,9 @@ import { Codex } from '@openai/codex-sdk';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, open as fsOpen, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, extname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -20,7 +20,28 @@ import { z } from 'zod';
 const execFileAsync = promisify(execFile);
 
 const APP_URI = 'ui://agy-codex/app.html';
-const SERVER_VERSION = '0.4.0';
+const SERVER_VERSION = '0.5.0';
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const IGNORED_WALK_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'target',
+  'dist',
+  'build',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.cache',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'coverage',
+]);
+
+function isImagePath(filePath) {
+  return IMAGE_EXTS.has(extname(String(filePath || '')).toLowerCase());
+}
 
 function parseArg(flag) {
   const args = process.argv.slice(2);
@@ -328,6 +349,164 @@ function discoverCodexProjects() {
   return found.slice(0, 12);
 }
 
+async function detectGoogleDriveStatus(settings = {}) {
+  const mounts = [];
+  const seen = new Set();
+  const tryAddReadableMount = async (label, rawPath) => {
+    if (!rawPath) return;
+    const norm = normalizeFolderPath(rawPath);
+    if (!norm || seen.has(norm)) return;
+    try {
+      const st = statSync(norm);
+      if (!st.isDirectory()) return;
+      const items = await readdir(norm);
+      const visible = items.filter((n) => !n.startsWith('.'));
+      if (visible.length === 0 && !settings.driveFolderPath) return;
+      seen.add(norm);
+      mounts.push({ label, path: norm });
+    } catch {}
+  };
+
+  if (settings.driveFolderPath) {
+    await tryAddReadableMount('Google Drive (Đã chọn)', settings.driveFolderPath);
+  }
+
+  const home = homedir();
+  if (process.platform === 'darwin') {
+    const cloudDir = join(home, 'Library', 'CloudStorage');
+    const entries = await readdir(cloudDir).catch(() => []);
+    for (const name of entries) {
+      if (!name.startsWith('GoogleDrive')) continue;
+      const root = join(cloudDir, name);
+      // Skip disconnected/archived FileProvider backup stubs
+      if (existsSync(join(root, '.drive_fs_ignore_preserved_domain'))) continue;
+      if (/\(\d{1,2}:\d{2}\s+\d{1,2}-\d{1,2}-\d{2}\)$/.test(name)) continue;
+
+      const subEntries = await readdir(root).catch(() => null);
+      if (!subEntries) continue;
+
+      const accountSuffix = name.replace(/^GoogleDrive-?/, '');
+      const labelBase = accountSuffix ? `Drive (${accountSuffix})` : 'Google Drive';
+      const preferredNames = new Set(['My Drive', 'Drive của tôi', 'Bộ nhớ của tôi']);
+      const matchedSub = subEntries.find((sub) => preferredNames.has(sub.normalize('NFC')));
+      if (matchedSub) {
+        await tryAddReadableMount(labelBase, join(root, matchedSub));
+      } else {
+        await tryAddReadableMount(labelBase, root);
+      }
+    }
+  } else if (process.platform === 'win32') {
+    await tryAddReadableMount('Google Drive (G:)', 'G:\\My Drive');
+    await tryAddReadableMount('Google Drive (G:)', 'G:\\');
+  }
+
+  await tryAddReadableMount('Google Drive', join(home, 'Google Drive'));
+  await tryAddReadableMount('Google Drive', join(home, 'google-drive'));
+
+  return {
+    connected: mounts.length > 0,
+    mounts,
+    driveFolderPath: settings.driveFolderPath || '',
+  };
+}
+
+async function readContextFileSnippet(filePath, maxBytes = 24_576) {
+  let st;
+  try {
+    st = statSync(filePath);
+    if (!st.isFile()) return null;
+  } catch {
+    return null;
+  }
+  const toRead = Math.min(st.size, maxBytes);
+  if (toRead === 0) {
+    return { path: filePath, name: basename(filePath), size: 0, binary: false, truncated: false, content: '' };
+  }
+  let fh;
+  try {
+    fh = await fsOpen(filePath, 'r');
+    const buf = Buffer.alloc(toRead);
+    const { bytesRead } = await fh.read(buf, 0, toRead, 0);
+    const slice = buf.subarray(0, bytesRead);
+    const checkLen = Math.min(slice.length, 4096);
+    let hasNul = false;
+    for (let i = 0; i < checkLen; i++) {
+      if (slice[i] === 0) {
+        hasNul = true;
+        break;
+      }
+    }
+    if (hasNul) {
+      return {
+        path: filePath,
+        name: basename(filePath),
+        size: st.size,
+        binary: true,
+        truncated: false,
+        content: '',
+      };
+    }
+    return {
+      path: filePath,
+      name: basename(filePath),
+      size: st.size,
+      binary: false,
+      truncated: st.size > bytesRead,
+      content: slice.toString('utf8'),
+    };
+  } catch {
+    return null;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+async function walkWorkspaceFiles(rootDir, query = '', maxEntries = 350, maxDepth = 4) {
+  const results = [];
+  const q = String(query || '').trim().toLowerCase();
+
+  async function walk(curDir, depth) {
+    if (depth > maxDepth || results.length >= maxEntries) return;
+    const entries = await readdir(curDir, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const e of entries) {
+      if (results.length >= maxEntries) break;
+      if (e.name === '.DS_Store') continue;
+      if (e.isDirectory() && IGNORED_WALK_DIRS.has(e.name)) continue;
+      if (e.name.startsWith('.') && e.name !== '.env.example' && e.name !== '.gitignore' && e.name !== '.github') continue;
+      const full = join(curDir, e.name);
+      const rel = relative(rootDir, full).replace(/\\/g, '/');
+      const isDir = e.isDirectory();
+      results.push({
+        path: full,
+        relPath: rel,
+        name: e.name,
+        isDir,
+        isImage: !isDir && isImagePath(e.name),
+      });
+      if (isDir) {
+        await walk(full, depth + 1);
+      }
+    }
+  }
+
+  await walk(rootDir, 0);
+
+  if (!q) return results.slice(0, 60);
+  return results
+    .filter((item) => item.relPath.toLowerCase().includes(q) || item.name.toLowerCase().includes(q))
+    .sort((a, b) => {
+      const aStarts = a.name.toLowerCase().startsWith(q) ? 0 : 1;
+      const bStarts = b.name.toLowerCase().startsWith(q) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      return a.relPath.length - b.relPath.length;
+    })
+    .slice(0, 60);
+}
+
 // Persistent state (saved threads & UI preferences) in ${PLUGIN_DATA}/state.json
 function defaultState() {
   const discovered = discoverCodexProjects();
@@ -340,6 +519,8 @@ function defaultState() {
     savedWorkspaces: initialDirs,
     projects: initialDirs.map((p) => ({ path: p, name: defaultProjectName(p), addedAt: Date.now() })),
     favoriteModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+    webSearch: false,
+    driveFolderPath: '',
   };
   syncProjectsList(settings);
   return {
@@ -595,15 +776,71 @@ async function startTurnJob(params) {
     state.threads = [threadRec, ...state.threads.filter((t) => t.localId !== threadRec.localId)];
   }
 
-  const imagePaths = Array.isArray(params.images)
-    ? params.images.map(normalizeFolderPath).filter((p) => p && existsSync(p))
+  const rawImages = Array.isArray(params.images) ? params.images : [];
+  const rawContextFiles = Array.isArray(params.contextFiles) ? params.contextFiles : [];
+  const imageSet = new Set();
+  const nonImageSet = new Set();
+
+  for (const raw of rawImages) {
+    const p = normalizeFolderPath(raw);
+    if (p && existsSync(p)) imageSet.add(p);
+  }
+  for (const raw of rawContextFiles) {
+    const p = normalizeFolderPath(raw);
+    if (!p || !existsSync(p)) continue;
+    if (isImagePath(p)) imageSet.add(p);
+    else nonImageSet.add(p);
+  }
+
+  const imagePaths = [...imageSet].slice(0, 8);
+  const filePaths = [...nonImageSet].slice(0, 12);
+
+  const extraFolders = Array.isArray(params.additionalFolders)
+    ? [
+        ...new Set(
+          params.additionalFolders
+            .map(normalizeFolderPath)
+            .filter((p) => {
+              if (!p || p === workingDirectory) return false;
+              try {
+                return statSync(p).isDirectory();
+              } catch {
+                return false;
+              }
+            }),
+        ),
+      ].slice(0, 6)
     : [];
+
+  const contextUrls = Array.isArray(params.contextUrls)
+    ? [
+        ...new Set(
+          params.contextUrls
+            .map((u) => String(u || '').trim())
+            .filter((u) => /^https?:\/\/\S+/i.test(u)),
+        ),
+      ].slice(0, 8)
+    : [];
+
+  const refThreads = Array.isArray(params.mentionThreads)
+    ? params.mentionThreads
+        .map((id) => state.threads.find((t) => t.localId === id && t.localId !== threadRec.localId))
+        .filter(Boolean)
+        .slice(0, 4)
+    : [];
+
+  const useWebSearch = Boolean(params.webSearch ?? state.settings.webSearch) || contextUrls.length > 0;
 
   threadRec.messages.push({
     id: randomUUID(),
     role: 'user',
     text: prompt,
     ...(imagePaths.length ? { images: imagePaths.map((p) => basename(p)) } : {}),
+    ...(filePaths.length ? { files: filePaths.map((p) => basename(p)) } : {}),
+    ...(extraFolders.length ? { folders: extraFolders.map((p) => basename(p) || p) } : {}),
+    ...(contextUrls.length ? { urls: contextUrls } : {}),
+    ...(refThreads.length ? { threads: refThreads.map((t) => t.title) } : {}),
+    ...(useWebSearch ? { webSearch: true } : {}),
     createdAt: Date.now(),
   });
   await saveState(state);
@@ -629,12 +866,56 @@ async function startTurnJob(params) {
   // Run Codex SDK streaming turn asynchronously
   (async () => {
     try {
+      const contextBlocks = [];
+
+      if (extraFolders.length > 0) {
+        contextBlocks.push(
+          `<attached_folders>\n${extraFolders.map((d) => `- ${d}`).join('\n')}\n</attached_folders>`,
+        );
+      }
+
+      if (contextUrls.length > 0) {
+        contextBlocks.push(
+          `<attached_urls>\n${contextUrls.map((u) => `- ${u}`).join('\n')}\n</attached_urls>`,
+        );
+      }
+
+      if (refThreads.length > 0) {
+        const threadSnippets = refThreads.map((t) => {
+          const tail = (t.messages || [])
+            .slice(-6)
+            .map((m) => `[${m.role}]: ${String(m.text || '').slice(0, 1200)}`)
+            .join('\n');
+          return `<referenced_conversation title="${t.title}">\n${tail}\n</referenced_conversation>`;
+        });
+        contextBlocks.push(threadSnippets.join('\n\n'));
+      }
+
+      if (filePaths.length > 0) {
+        const snippets = (await Promise.all(filePaths.map((fp) => readContextFileSnippet(fp)))).filter(Boolean);
+        if (snippets.length > 0) {
+          const formatted = snippets.map((s) => {
+            if (s.binary) {
+              return `<attached_file path="${s.path}" size_bytes="${s.size}" binary="true">\n[Binary file on disk — inspect directly via path if needed]\n</attached_file>`;
+            }
+            const truncNote = s.truncated ? `\n… [Truncated at 24 KB; full file (${s.size} bytes) is at ${s.path}]` : '';
+            return `<attached_file path="${s.path}" size_bytes="${s.size}">\n${s.content}${truncNote}\n</attached_file>`;
+          });
+          contextBlocks.push(`<attached_files>\n${formatted.join('\n\n')}\n</attached_files>`);
+        }
+      }
+
+      const effectivePrompt =
+        contextBlocks.length > 0 ? `${contextBlocks.join('\n\n')}\n\n${prompt}` : prompt;
+
       const codex = await createCodexInstance();
       const threadOpts = {
         ...(model ? { model } : {}),
         modelReasoningEffort: reasoningEffort,
         sandboxMode,
         workingDirectory,
+        ...(extraFolders.length > 0 ? { additionalDirectories: extraFolders } : {}),
+        ...(useWebSearch ? { webSearchMode: 'live' } : {}),
         skipGitRepoCheck: true,
         approvalPolicy: 'never',
       };
@@ -643,8 +924,8 @@ async function startTurnJob(params) {
         : codex.startThread(threadOpts);
 
       const turnInput = imagePaths.length
-        ? [{ type: 'text', text: prompt }, ...imagePaths.map((path) => ({ type: 'local_image', path }))]
-        : prompt;
+        ? [{ type: 'text', text: effectivePrompt }, ...imagePaths.map((path) => ({ type: 'local_image', path }))]
+        : effectivePrompt;
       const { events } = await thread.runStreamed(turnInput, { signal: controller.signal });
       for await (const ev of events) {
         job.updatedAt = Date.now();
@@ -809,6 +1090,7 @@ registerAppTool(
       state.settings.model = def.id;
       state.settings.reasoningEffort = def.defaultEffort || 'medium';
     }
+    const drive = await detectGoogleDriveStatus(state.settings);
     const summaryText = snapshot.signedIn
       ? `Codex ready (${snapshot.account.type}${snapshot.account.email ? ': ' + snapshot.account.email : ''}, ${snapshot.models.length} models).`
       : 'Codex is not signed in yet. Open the Codex panel to sign in with ChatGPT/Codex or an OpenAI API key.';
@@ -820,6 +1102,7 @@ registerAppTool(
         settings: state.settings,
         projects: enrichProjects(state.settings),
         threads: compactThreadsForUi(state.threads),
+        drive,
       },
     };
   },
@@ -929,6 +1212,7 @@ registerAppTool(
       state.settings.model = def.id;
       state.settings.reasoningEffort = def.defaultEffort || 'medium';
     }
+    const drive = await detectGoogleDriveStatus(state.settings);
     return {
       content: [{ type: 'text', text: snapshot.signedIn ? 'Signed in' : 'Signed out' }],
       structuredContent: {
@@ -936,6 +1220,7 @@ registerAppTool(
         settings: state.settings,
         projects: enrichProjects(state.settings),
         threads: compactThreadsForUi(state.threads),
+        drive,
       },
     };
   },
@@ -1056,7 +1341,12 @@ registerAppTool(
       reasoningEffort: z.enum(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
       workingDirectory: z.string().optional(),
       sandboxMode: z.enum(['read-only', 'workspace-write']).optional(),
-      images: z.array(z.string()).max(6).optional(),
+      images: z.array(z.string()).max(8).optional(),
+      contextFiles: z.array(z.string()).max(12).optional(),
+      additionalFolders: z.array(z.string()).max(6).optional(),
+      contextUrls: z.array(z.string()).max(8).optional(),
+      mentionThreads: z.array(z.string()).max(4).optional(),
+      webSearch: z.boolean().optional(),
     }),
     _meta: { ui: { visibility: ['app'] } },
   },
@@ -1234,6 +1524,8 @@ registerAppTool(
       workingDirectory: z.string().optional(),
       savedWorkspaces: z.array(z.string()).max(25).optional(),
       favoriteModels: z.array(z.string()).max(15).optional(),
+      webSearch: z.boolean().optional(),
+      driveFolderPath: z.string().optional(),
     }),
     _meta: { ui: { visibility: ['app'] } },
   },
@@ -1243,14 +1535,19 @@ registerAppTool(
     if (patch.workingDirectory) {
       patch.workingDirectory = normalizeFolderPath(patch.workingDirectory);
     }
+    if (typeof patch.driveFolderPath === 'string') {
+      patch.driveFolderPath = patch.driveFolderPath.trim() ? normalizeFolderPath(patch.driveFolderPath) : '';
+    }
     state.settings = { ...state.settings, ...patch };
     syncProjectsList(state.settings);
     await saveState(state);
+    const drive = await detectGoogleDriveStatus(state.settings);
     return {
       content: [{ type: 'text', text: 'Saved' }],
       structuredContent: {
         settings: state.settings,
         projects: enrichProjects(state.settings),
+        drive,
       },
     };
   },
@@ -1442,28 +1739,39 @@ registerAppTool(
   server,
   'codex_pick_folder_dialog',
   {
-    title: 'Open native macOS folder chooser',
-    description: 'Open macOS Finder folder picker dialog and return the chosen folder path.',
+    title: 'Open native OS folder chooser',
+    description: 'Open OS folder picker dialog and return the chosen folder path.',
     inputSchema: z.object({}),
     _meta: { ui: { visibility: ['app'] } },
   },
   async () => {
-    if (process.platform !== 'darwin') {
-      return {
-        content: [{ type: 'text', text: 'Unsupported platform' }],
-        structuredContent: { ok: false, unsupported: true },
-      };
-    }
     try {
-      const { stdout } = await execFileAsync(
-        '/usr/bin/osascript',
-        ['-e', 'POSIX path of (choose folder with prompt "Chọn thư mục dự án cho Codex:")'],
-        { timeout: 120_000 },
-      );
+      let stdout = '';
+      if (process.platform === 'darwin') {
+        const res = await execFileAsync(
+          '/usr/bin/osascript',
+          ['-e', 'POSIX path of (choose folder with prompt "Chọn thư mục cho Codex:")'],
+          { timeout: 120_000 },
+        );
+        stdout = res.stdout;
+      } else if (process.platform === 'win32') {
+        const psScript =
+          'Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; if ($f.ShowDialog() -eq "OK") { Write-Output $f.SelectedPath }';
+        const res = await execFileAsync('powershell.exe', ['-NoProfile', '-Sta', '-Command', psScript], {
+          timeout: 120_000,
+        });
+        stdout = res.stdout;
+      } else {
+        const res = await execFileAsync('zenity', ['--file-selection', '--directory'], { timeout: 120_000 });
+        stdout = res.stdout;
+      }
       const folderPath = normalizeFolderPath(stdout);
+      if (!folderPath) {
+        return { content: [{ type: 'text', text: 'Cancelled' }], structuredContent: { ok: false, cancelled: true } };
+      }
       return {
         content: [{ type: 'text', text: folderPath }],
-        structuredContent: { ok: Boolean(folderPath), folderPath },
+        structuredContent: { ok: true, folderPath, name: basename(folderPath) || folderPath },
       };
     } catch {
       return {
@@ -1471,6 +1779,255 @@ registerAppTool(
         structuredContent: { ok: false, cancelled: true },
       };
     }
+  },
+);
+
+registerAppTool(
+  server,
+  'codex_pick_files_dialog',
+  {
+    title: 'Open native OS multi-file chooser',
+    description: 'Open OS file picker dialog allowing multiple files of any type to attach as Codex context.',
+    inputSchema: z.object({}),
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  async () => {
+    try {
+      let stdout = '';
+      if (process.platform === 'darwin') {
+        const res = await execFileAsync(
+          '/usr/bin/osascript',
+          [
+            '-e',
+            'set chosenFiles to choose file with prompt "Chọn file đính kèm cho Codex:" with multiple selections allowed',
+            '-e',
+            'set outLines to {}',
+            '-e',
+            'repeat with f in chosenFiles',
+            '-e',
+            'set end of outLines to POSIX path of f',
+            '-e',
+            'end repeat',
+            '-e',
+            "set AppleScript's text item delimiters to linefeed",
+            '-e',
+            'return outLines as text',
+          ],
+          { timeout: 120_000 },
+        );
+        stdout = res.stdout;
+      } else if (process.platform === 'win32') {
+        const psScript =
+          'Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq "OK") { $d.FileNames | ForEach-Object { Write-Output $_ } }';
+        const res = await execFileAsync('powershell.exe', ['-NoProfile', '-Sta', '-Command', psScript], {
+          timeout: 120_000,
+        });
+        stdout = res.stdout;
+      } else {
+        const res = await execFileAsync('zenity', ['--file-selection', '--multiple', '--separator=\n'], {
+          timeout: 120_000,
+        });
+        stdout = res.stdout;
+      }
+
+      const rawLines = String(stdout || '')
+        .split(/\r?\n/)
+        .map((l) => normalizeFolderPath(l))
+        .filter((p) => p && existsSync(p));
+
+      if (!rawLines.length) {
+        return { content: [{ type: 'text', text: 'Cancelled' }], structuredContent: { ok: false, cancelled: true } };
+      }
+
+      const files = rawLines.map((p) => {
+        let size = 0;
+        try {
+          size = statSync(p).size;
+        } catch {}
+        return {
+          path: p,
+          name: basename(p),
+          isImage: isImagePath(p),
+          size,
+        };
+      });
+
+      return {
+        content: [{ type: 'text', text: `Picked ${files.length} file(s)` }],
+        structuredContent: { ok: true, files },
+      };
+    } catch {
+      return {
+        content: [{ type: 'text', text: 'Cancelled' }],
+        structuredContent: { ok: false, cancelled: true },
+      };
+    }
+  },
+);
+
+registerAppTool(
+  server,
+  'codex_list_workspace_files',
+  {
+    title: 'List workspace files and folders for @ Mentions',
+    description: 'Search files and subdirectories in the current project folder for @ mention autocomplete.',
+    inputSchema: z.object({
+      workingDirectory: z.string().optional(),
+      query: z.string().max(120).optional(),
+    }),
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  async (args = {}) => {
+    const state = await loadState();
+    const candidate = args.workingDirectory
+      ? normalizeFolderPath(args.workingDirectory)
+      : state.settings.workingDirectory || homedir();
+    const rootDir = candidate && existsSync(candidate) ? candidate : homedir();
+    const files = await walkWorkspaceFiles(rootDir, args.query || '');
+    return {
+      content: [{ type: 'text', text: `${files.length} workspace items` }],
+      structuredContent: {
+        rootDir,
+        files,
+      },
+    };
+  },
+);
+
+registerAppTool(
+  server,
+  'codex_browse_entries',
+  {
+    title: 'Browse directories and files for Add Context / Drive',
+    description: 'Read-only directory listing returning both folders and files.',
+    inputSchema: z.object({
+      dirPath: z.string().optional(),
+    }),
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  async (args = {}) => {
+    const state = await loadState();
+    const drive = await detectGoogleDriveStatus(state.settings);
+    let candidate = args.dirPath
+      ? normalizeFolderPath(args.dirPath)
+      : drive.mounts[0]?.path || state.settings.workingDirectory || homedir();
+    while (candidate && candidate !== '/' && (!existsSync(candidate) || !statSync(candidate).isDirectory())) {
+      candidate = dirname(candidate);
+    }
+    if (!candidate || !existsSync(candidate)) candidate = homedir();
+
+    const dirents = await readdir(candidate, { withFileTypes: true }).catch(() => []);
+    const entries = dirents
+      .filter((e) => !e.name.startsWith('.') || e.name === '.env.example')
+      .map((e) => {
+        const full = join(candidate, e.name);
+        const isDir = e.isDirectory();
+        let size = 0;
+        if (!isDir) {
+          try {
+            size = statSync(full).size;
+          } catch {}
+        }
+        return {
+          name: e.name,
+          path: full,
+          isDir,
+          isImage: !isDir && isImagePath(e.name),
+          size,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      })
+      .slice(0, 120);
+
+    const home = homedir();
+    const quickRoots = [
+      ...drive.mounts.map((m) => ({ label: m.label, path: m.path, isDrive: true })),
+      { label: 'Dự án hiện tại', path: state.settings.workingDirectory || home },
+      { label: 'Desktop', path: join(home, 'Desktop') },
+      { label: 'Documents', path: join(home, 'Documents') },
+      { label: 'Downloads', path: join(home, 'Downloads') },
+    ].filter((r) => r.path && existsSync(r.path));
+
+    return {
+      content: [{ type: 'text', text: `Browsing ${candidate}` }],
+      structuredContent: {
+        currentDir: candidate,
+        parentDir: candidate === '/' ? null : dirname(candidate),
+        entries,
+        quickRoots,
+        drive,
+      },
+    };
+  },
+);
+
+registerAppTool(
+  server,
+  'codex_resolve_path',
+  {
+    title: 'Validate and resolve a local file or folder path',
+    description: 'Check whether a pasted path is an existing file or folder for Add Context.',
+    inputSchema: z.object({
+      targetPath: z.string().min(1),
+    }),
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  async (args) => {
+    const norm = normalizeFolderPath(args.targetPath);
+    if (!norm || !existsSync(norm)) {
+      return {
+        content: [{ type: 'text', text: 'Not found' }],
+        structuredContent: {
+          ok: false,
+          path: norm,
+          message: `Không tìm thấy đường dẫn: ${norm || args.targetPath}`,
+        },
+      };
+    }
+    try {
+      const st = statSync(norm);
+      const isDir = st.isDirectory();
+      const isFile = st.isFile();
+      return {
+        content: [{ type: 'text', text: norm }],
+        structuredContent: {
+          ok: isDir || isFile,
+          path: norm,
+          name: basename(norm) || norm,
+          isDir,
+          isFile,
+          isImage: isFile && isImagePath(norm),
+          size: isFile ? st.size : 0,
+        },
+      };
+    } catch (err) {
+      return {
+        content: [{ type: 'text', text: 'Error' }],
+        structuredContent: { ok: false, path: norm, message: err?.message || String(err) },
+      };
+    }
+  },
+);
+
+registerAppTool(
+  server,
+  'codex_drive_status',
+  {
+    title: 'Check Google Drive local sync mount status',
+    description: 'Check whether Google Drive for Desktop or a linked Drive folder is available locally.',
+    inputSchema: z.object({}),
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  async () => {
+    const state = await loadState();
+    const drive = await detectGoogleDriveStatus(state.settings);
+    return {
+      content: [{ type: 'text', text: drive.connected ? 'Drive connected' : 'Drive not connected' }],
+      structuredContent: drive,
+    };
   },
 );
 

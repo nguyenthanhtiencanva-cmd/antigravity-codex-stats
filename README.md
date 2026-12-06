@@ -15,7 +15,10 @@ Kết nối trực tiếp với **OpenAI Codex CLI** (`@openai/codex`), **`codex
   - Sidebar bên trái quản lý **Dự án** + **Hội thoại gần đây** + hộp **Quota Codex**.
   - Luồng trả lời thoáng không viền kèm thanh thu gọn **`Worked for Xs · N suy luận · N lệnh · N sửa file`** theo thời gian thực.
   - Hỗ trợ bảng biểu Markdown, trích dẫn, khối mã có nút `Copy`, tách nhánh hội thoại (**`⑂ Nhánh mới`**), sửa/chạy lại tin nhắn và nút **`↗ Gửi sang Antigravity`** khi mở ở Side Pane.
-  - **Ô nhập liệu nổi (Floating Composer Card):** tự giãn dòng, `Enter` để gửi / `Shift+Enter` xuống dòng (an toàn với bộ gõ tiếng Việt IME), đính kèm ảnh (`local_image`), bảng chọn nổi **Model + Reasoning Effort** (`Low` → `Ultra`, có ghim `★` yêu thích) và nút chuyển quyền **`🔒 Chỉ đọc` / `⚡ Cho sửa file`**.
+  - **Ô nhập liệu nổi (Floating Composer Card) & Menu `Add Context` (`+`, `@`, `/`):**
+    - Bảng nổi **`Add Context`** khi bấm dấu **`+`** đồng bộ 6 mục như Antigravity: **`Files`** (chọn nhiều file code/tài liệu/ảnh), **`Folder`** (đính kèm thêm thư mục ngữ cảnh `--add-dir`), **`Mentions`** (`@` tìm nhanh file/folder trong dự án & hội thoại cũ), **`Actions`** (`/` lệnh tắt `/review`, `/plan`, `/fix`, `/explain`, `/test`, `/web`, `/new`, `/project`), **`Browser`** (bật tìm kiếm Web trực tiếp `web_search="live"` & đính kèm URL) và **`Drive`** (tự nhận diện thư mục Google Drive đồng bộ hoặc mở đăng nhập/dán link Google Drive).
+    - Tự động gợi ý trực tiếp khi gõ **`@`** (mention file/folder) hoặc **`/`** (actions) ngay trong ô chat mà không làm ngắt bộ gõ tiếng Việt IME.
+    - Bảng chọn nổi **Model + Reasoning Effort** (`Low` → `Ultra`, có ghim `★` yêu thích) và nút chuyển quyền **`🔒 Chỉ đọc` / `⚡ Cho sửa file`**.
 - **Quản lý dự án bằng đường dẫn Folder:** dán đường dẫn bất kỳ (`/path/...`, `~/...`, nháy từ Finder, `file://`), mở hộp thoại chọn folder của Finder (macOS), duyệt cây thư mục ngay trong khung, hoặc tạo mới folder nếu chưa có.
 - **Kèm MCP tool `ask_codex`:** cho phép agent trong khung chat chính của Antigravity ủy quyền câu hỏi / review code sang model Codex chỉ bằng lời nhắc tự nhiên.
 
