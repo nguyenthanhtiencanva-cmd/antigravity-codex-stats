@@ -1,0 +1,11 @@
+{
+  "name": "agy-stats",
+  "displayName": "Usage Stats",
+  "description": "Read-only Antigravity telemetry dashboard: tokens, prompt cache hit rate, cache drop anomalies, TPS/TTFT speed, model breakdown, and estimated cost.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Mở Usage Stats 7 ngày gần nhất",
+    "Kiểm tra các lần rớt cache bất thường trong 30 ngày qua",
+    "Xem chi tiết token và chi phí ước tính của các hội thoại gần nhất"
+  ]
+}

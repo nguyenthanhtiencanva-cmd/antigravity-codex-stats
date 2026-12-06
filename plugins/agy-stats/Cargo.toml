@@ -1,0 +1,26 @@
+[package]
+name = "agy-stats"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone read-only Antigravity telemetry & HTML dashboard CLI (no CDP, no daemon)"
+license = "MIT"
+
+[lib]
+name = "agy_stats"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agy-stats"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,11 @@
+{
+  "name": "agy-codex",
+  "displayName": "Codex",
+  "description": "Official OpenAI Codex integration for Antigravity: sign in with your ChatGPT/Codex account, inspect Codex models and 5h/weekly rate limits, chat in a dedicated panel, or delegate tasks via ask_codex.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Mở bảng Codex trong Antigravity",
+    "Nhờ Codex (GPT-6.2-Sol) review đoạn code đang làm",
+    "Kiểm tra danh sách model và hạn mức tài khoản Codex"
+  ]
+}
