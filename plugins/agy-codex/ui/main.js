@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Codex', version: '0.5.0' }, {});
+const app = new App({ name: 'Codex', version: '0.5.1' }, {});
 
 const EFFORT_LABELS = {
   minimal: 'Minimal',
@@ -381,6 +381,13 @@ function applySnapshot(sc) {
     const def = state.models.find((m) => m.isDefault) || state.models[0];
     state.settings.model = def.id;
     state.settings.reasoningEffort = def.defaultEffort || 'medium';
+  }
+  if (sc.activeJob && sc.activeJob.status === 'running') {
+    state.activeJob = sc.activeJob;
+    if (!state.activeThreadId && sc.activeJob.localThreadId) {
+      state.activeThreadId = sc.activeJob.localThreadId;
+    }
+    startTurnPolling(sc.activeJob.jobId);
   }
   state.loading = false;
 }
@@ -1071,7 +1078,7 @@ function startTurnPolling(jobId) {
       const sc = res?.structuredContent;
       if (!sc?.found) {
         state.activeJob = null;
-        render();
+        await refreshStatus();
         return;
       }
       state.activeJob = sc.job;
@@ -2854,6 +2861,24 @@ document.addEventListener('click', () => {
     state.plusSubView = 'root';
     state.inlineTrigger = null;
     refreshPopoverAndChipsOnly();
+  }
+});
+
+// Sync active turn or threads immediately when user returns to the Codex tab
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || state.loading) return;
+  if (state.activeJob?.jobId) {
+    startTurnPolling(state.activeJob.jobId);
+  } else {
+    app
+      .callServerTool({ name: 'codex_status', arguments: {} })
+      .then((r) => {
+        if (r?.structuredContent) {
+          applySnapshot(r.structuredContent);
+          render();
+        }
+      })
+      .catch(() => {});
   }
 });
 

@@ -20,7 +20,7 @@ import { z } from 'zod';
 const execFileAsync = promisify(execFile);
 
 const APP_URI = 'ui://agy-codex/app.html';
-const SERVER_VERSION = '0.5.0';
+const SERVER_VERSION = '0.5.1';
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 const IGNORED_WALK_DIRS = new Set([
@@ -680,12 +680,39 @@ function summarizeItem(item) {
 const activeJobs = new Map();
 
 function pruneOldJobs() {
-  const cutoff = Date.now() - 30 * 60_000;
+  const cutoff = Date.now() - 120 * 60_000;
   for (const [id, job] of activeJobs.entries()) {
     if (job.status !== 'running' && job.updatedAt < cutoff) {
       activeJobs.delete(id);
     }
   }
+}
+
+function isMissingRolloutError(err) {
+  const msg = String(err?.message || err || '');
+  return /no rollout found|thread\/resume failed|rollout.*not found/i.test(msg);
+}
+
+function buildPriorHistoryBlock(priorMessages) {
+  const valid = (Array.isArray(priorMessages) ? priorMessages : []).filter(
+    (m) => (m.role === 'user' || m.role === 'assistant') && m.text,
+  );
+  if (!valid.length) return '';
+  const lines = valid.slice(-8).map((m) => {
+    const roleTag = m.role === 'user' ? 'User' : 'Assistant';
+    const body = String(m.text || '').slice(0, 2500);
+    return `[${roleTag}]:\n${body}`;
+  });
+  return `<prior_conversation_history>\n${lines.join('\n\n')}\n</prior_conversation_history>`;
+}
+
+function getRunningJobForUi() {
+  for (const job of activeJobs.values()) {
+    if (job.status === 'running') {
+      return serializeJob(job);
+    }
+  }
+  return null;
 }
 
 async function createCodexInstance() {
@@ -830,6 +857,7 @@ async function startTurnJob(params) {
     : [];
 
   const useWebSearch = Boolean(params.webSearch ?? state.settings.webSearch) || contextUrls.length > 0;
+  const priorMessages = [...(threadRec.messages || [])];
 
   threadRec.messages.push({
     id: randomUUID(),
@@ -905,8 +933,9 @@ async function startTurnJob(params) {
         }
       }
 
-      const effectivePrompt =
+      const basePrompt =
         contextBlocks.length > 0 ? `${contextBlocks.join('\n\n')}\n\n${prompt}` : prompt;
+      const historyBlock = buildPriorHistoryBlock(priorMessages);
 
       const codex = await createCodexInstance();
       const threadOpts = {
@@ -919,41 +948,65 @@ async function startTurnJob(params) {
         skipGitRepoCheck: true,
         approvalPolicy: 'never',
       };
-      const thread = threadRec.codexThreadId
-        ? codex.resumeThread(threadRec.codexThreadId, threadOpts)
-        : codex.startThread(threadOpts);
 
-      const turnInput = imagePaths.length
-        ? [{ type: 'text', text: effectivePrompt }, ...imagePaths.map((path) => ({ type: 'local_image', path }))]
-        : effectivePrompt;
-      const { events } = await thread.runStreamed(turnInput, { signal: controller.signal });
-      for await (const ev of events) {
-        job.updatedAt = Date.now();
-        if (ev.type === 'thread.started' && ev.thread_id) {
-          job.codexThreadId = ev.thread_id;
-          threadRec.codexThreadId = ev.thread_id;
-        } else if (ev.type === 'item.started' || ev.type === 'item.updated' || ev.type === 'item.completed') {
-          const summary = summarizeItem(ev.item);
-          if (summary) {
-            const key = summary.id || String(job.itemOrder.length);
-            if (!job.itemsById.has(key)) job.itemOrder.push(key);
-            job.itemsById.set(key, summary);
-            if (summary.type === 'agent_message' && summary.text) {
-              job.finalResponse = summary.text;
+      const executeStreamAttempt = async (resumeId) => {
+        const thread = resumeId
+          ? codex.resumeThread(resumeId, threadOpts)
+          : codex.startThread(threadOpts);
+        const promptForAttempt =
+          !resumeId && historyBlock ? `${historyBlock}\n\n${basePrompt}` : basePrompt;
+        const turnInput = imagePaths.length
+          ? [
+              { type: 'text', text: promptForAttempt },
+              ...imagePaths.map((path) => ({ type: 'local_image', path })),
+            ]
+          : promptForAttempt;
+
+        const { events } = await thread.runStreamed(turnInput, { signal: controller.signal });
+        for await (const ev of events) {
+          job.updatedAt = Date.now();
+          if (ev.type === 'thread.started' && ev.thread_id) {
+            job.codexThreadId = ev.thread_id;
+            threadRec.codexThreadId = ev.thread_id;
+          } else if (ev.type === 'item.started' || ev.type === 'item.updated' || ev.type === 'item.completed') {
+            const summary = summarizeItem(ev.item);
+            if (summary) {
+              const key = summary.id || String(job.itemOrder.length);
+              if (!job.itemsById.has(key)) job.itemOrder.push(key);
+              job.itemsById.set(key, summary);
+              if (summary.type === 'agent_message' && summary.text) {
+                job.finalResponse = summary.text;
+              }
             }
+          } else if (ev.type === 'turn.completed') {
+            job.usage = ev.usage || null;
+          } else if (ev.type === 'turn.failed') {
+            throw new Error(ev.error?.message || 'Codex turn thất bại.');
+          } else if (ev.type === 'error') {
+            throw new Error(ev.message || 'Lỗi từ Codex.');
           }
-        } else if (ev.type === 'turn.completed') {
-          job.usage = ev.usage || null;
-        } else if (ev.type === 'turn.failed') {
-          throw new Error(ev.error?.message || 'Codex turn thất bại.');
-        } else if (ev.type === 'error') {
-          throw new Error(ev.message || 'Lỗi từ Codex.');
         }
-      }
 
-      if (thread.id) {
-        job.codexThreadId = thread.id;
-        threadRec.codexThreadId = thread.id;
+        if (thread.id) {
+          job.codexThreadId = thread.id;
+          threadRec.codexThreadId = thread.id;
+        }
+      };
+
+      try {
+        await executeStreamAttempt(threadRec.codexThreadId);
+      } catch (firstErr) {
+        if (threadRec.codexThreadId && !controller.signal.aborted && isMissingRolloutError(firstErr)) {
+          // Rollout session was cleared or account switched — seamlessly start a fresh thread seeded with history
+          threadRec.codexThreadId = null;
+          job.codexThreadId = null;
+          job.itemsById.clear();
+          job.itemOrder.length = 0;
+          job.finalResponse = '';
+          await executeStreamAttempt(null);
+        } else {
+          throw firstErr;
+        }
       }
 
       const activity = job.itemOrder
@@ -1103,6 +1156,7 @@ registerAppTool(
         projects: enrichProjects(state.settings),
         threads: compactThreadsForUi(state.threads),
         drive,
+        activeJob: getRunningJobForUi(),
       },
     };
   },
@@ -1158,11 +1212,21 @@ registerAppTool(
       skipGitRepoCheck: true,
       approvalPolicy: 'never',
     };
-    const thread = args.threadId
+    let thread = args.threadId
       ? codex.resumeThread(args.threadId, threadOpts)
       : codex.startThread(threadOpts);
 
-    const turn = await thread.run(args.prompt);
+    let turn;
+    try {
+      turn = await thread.run(args.prompt);
+    } catch (err) {
+      if (args.threadId && isMissingRolloutError(err)) {
+        thread = codex.startThread(threadOpts);
+        turn = await thread.run(args.prompt);
+      } else {
+        throw err;
+      }
+    }
     const usage = turn.usage || null;
     const header = [
       `[Codex ${model || 'default'} · effort=${reasoningEffort} · sandbox=${sandboxMode}]`,
@@ -1221,6 +1285,7 @@ registerAppTool(
         projects: enrichProjects(state.settings),
         threads: compactThreadsForUi(state.threads),
         drive,
+        activeJob: getRunningJobForUi(),
       },
     };
   },
